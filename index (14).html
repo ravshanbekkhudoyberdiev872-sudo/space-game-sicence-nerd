@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OrbitLab</title>
+<link href="https://fonts.googleapis.com/css2?family=Michroma&family=Barlow:wght@300;500&display=swap" rel="stylesheet">
+<style>
+.panel{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);width:max-content;max-width:calc(100% - 24px);box-sizing:border-box;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:center;padding:10px 14px;background:rgba(10,15,26,.9);border:1px solid #27324A;box-shadow:0 8px 30px rgba(0,0,0,.6);color:#EDF1F7;font:500 14px Barlow,system-ui,sans-serif}
+.panel button{font:inherit;color:inherit;background:transparent;border:1px solid #27324A;padding:6px 12px;cursor:pointer;transition:border-color .2s,box-shadow .2s}
+.panel button:hover,.panel button:focus-visible{border-color:#E3B64A;box-shadow:0 0 10px rgba(227,182,74,.45);outline:none}
+.panel button[aria-pressed="true"]{color:#000;background:#E3B64A;border-color:#E3B64A}
+.panel label{display:flex;align-items:center;gap:8px}
+.panel input{accent-color:#E3B64A;width:120px}
+.panel output{min-width:42px;color:#E3B64A}
+.presets,.telemetry{top:12px;bottom:auto;transform:none;flex-direction:column;align-items:stretch;gap:6px}
+.presets{left:12px}
+.telemetry{left:auto;right:12px;width:172px}
+.telemetry h2{margin:0;font:400 11px Michroma,sans-serif;color:#E3B64A}
+.telemetry div{display:flex;justify-content:space-between;gap:8px;border-top:1px solid #27324A;padding-top:4px}
+.telemetry div[hidden]{display:none}
+html,body{margin:0;height:100%;overflow:hidden;background:#000}
+canvas{display:block;width:100%;height:100%;cursor:crosshair;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="space" aria-label="Space. Click and drag to launch a body."></canvas>
+<nav class="panel presets" id="presets" aria-label="Presets">
+  <button data-preset="solar">Solar system</button>
+  <button data-preset="binary">Binary stars</button>
+  <button data-preset="blackhole">Black hole disk</button>
+  <button data-preset="eight">Figure eight</button>
+  <button data-preset="chaos">Chaos</button>
+</nav>
+<aside class="panel telemetry">
+  <h2>Telemetry</h2>
+  <div><span>Bodies</span><output id="tBodies"></output></div>
+  <div><span>Total mass</span><output id="tMass"></output></div>
+  <div><span>Collisions</span><output id="tHits"></output></div>
+  <div><span>Sim days</span><output id="tDays"></output></div>
+  <div id="followRow" hidden><span>Following</span><output id="tFollow"></output></div>
+  <button id="stopFollow" hidden>Stop following</button>
+</aside>
+<div class="panel">
+  <div id="types" role="group" aria-label="Body type">
+    <button data-type="moon" aria-pressed="false">Moon</button>
+    <button data-type="planet" aria-pressed="true">Planet</button>
+    <button data-type="star" aria-pressed="false">Star</button>
+    <button data-type="blackhole" aria-pressed="false">Black hole</button>
+  </div>
+  <label>Speed <input id="speed" type="range" min="0.25" max="4" step="0.25" value="1"><output id="speedText">1x</output></label>
+  <button id="pause">Pause</button>
+</div>
+<script>
+const canvas = document.getElementById("space");
+const ctx = canvas.getContext("2d");
+const colors = ["#6FB8D6", "#E0664F", "#8FD19E", "#B39DDB", "#EDF1F7"];
+// Physics settings
+const G = 1000;       // strength of gravity
+let softening = 10;   // stops the force exploding when bodies are very close
+const DAYS_PER_SECOND = 10;
+const STEPS = 8;      // small physics steps per frame
+
+// Positions are measured from the middle of the screen
+// Each body type has its own mass and size. A higher rank wins a merge.
+const TYPES = {
+  moon:      { m: 1,    r: 5,  rank: 1, color: "#AEB6C4" },
+  planet:    { m: 15,   r: 10, rank: 2 },
+  star:      { m: 1500, r: 26, rank: 3, color: "#E3B64A" },
+  blackhole: { m: 8000, r: 18, rank: 4, color: "#000000" }
+};
+const TRAIL_LENGTH = 220;
+
+const sun = { type: "star", x: 0, y: 0, vx: 0, vy: 0, m: 2000, r: 36, color: "#E3B64A", trail: [] };
+const bodies = [sun];
+let particles = [];
+let selectedType = "planet";
+let timeSpeed = 1;
+let paused = false;
+let collisions = 0;
+let days = 0;
+let selected = null;  // the body the camera follows
+let extent = 0;       // size of the current preset, used to zoom out
+const camera = { x: 0, y: 0, zoom: 1, offX: 0, offY: 0 };
+let aim = null;       // the body being launched while you drag
+let lastTime = 0;
+let created = 0;
+let stars = [];
+let w, h;
+
+// Fit the canvas to the window and make new background stars
+function resize() {
+  const ratio = window.devicePixelRatio || 1;
+  w = window.innerWidth;
+  h = window.innerHeight;
+  canvas.width = w * ratio;
+  canvas.height = h * ratio;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  stars = [];
+  for (let i = 0; i < w * h / 3000; i++) {
+    stars.push({ x: Math.random() * w, y: Math.random() * h,
+                 r: Math.random() * 1.2 + 0.2, a: Math.random() * 0.7 + 0.2 });
+  }
+  fitZoom();
+}
+
+function fitZoom() {
+  camera.zoom = extent ? Math.min(1, (Math.min(w, h) / 2 - 30) / extent) : 1;
+}
+
+// Screen position to world position
+function toWorld(sx, sy) {
+  return { x: (sx - w / 2) / camera.zoom + camera.x,
+           y: (sy - h / 2) / camera.zoom + camera.y };
+}
+
+// Draw one glowing, shaded ball
+function drawBody(body) {
+  const x = body.x, y = body.y, r = body.r;
+  ctx.save();
+  if (body.type === "blackhole") {
+    ctx.shadowColor = "#E3B64A";
+    ctx.shadowBlur = 30;
+    ctx.fillStyle = "#000";
+    ctx.strokeStyle = "#E3B64A";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+  const isStar = body.type === "star";
+  ctx.shadowColor = body.color;
+  ctx.shadowBlur = isStar ? 60 : 18;
+
+  // planets and moons are lit from the closest star
+  let lx = 0, ly = 0;
+  if (!isStar) {
+    let dx = -1, dy = -1, best = Infinity;
+    for (const o of bodies) {
+      const d = Math.hypot(o.x - body.x, o.y - body.y);
+      if (o.type === "star" && d < best) {
+        best = d;
+        dx = o.x - body.x;
+        dy = o.y - body.y;
+      }
+    }
+    const len = Math.hypot(dx, dy) || 1;
+    lx = dx / len * r * 0.45;
+    ly = dy / len * r * 0.45;
+  }
+
+  const shade = ctx.createRadialGradient(x + lx, y + ly, r * 0.1, x, y, r);
+  shade.addColorStop(0, "#FFFFFF");
+  shade.addColorStop(0.35, body.color);
+  shade.addColorStop(1, isStar ? "#C9701C" : "#10182B");
+  ctx.fillStyle = shade;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+// A thin line that fades out towards the oldest point
+function drawTrail(body) {
+  const t = body.trail;
+  ctx.save();
+  ctx.strokeStyle = body.type === "blackhole" ? "#E3B64A" : body.color;
+  ctx.lineWidth = 1.5 / camera.zoom;
+  const size = Math.ceil(t.length / 6);
+  for (let start = 0; start < t.length - 1; start += size) {
+    ctx.globalAlpha = (start + size) / (t.length + size) * 0.7;
+    ctx.beginPath();
+    ctx.moveTo(t[start].x, t[start].y);
+    for (let i = start + 1; i <= start + size && i < t.length; i++) ctx.lineTo(t[i].x, t[i].y);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, w, h);
+  for (const s of stars) {
+    ctx.fillStyle = `rgba(237,241,247,${s.a})`;
+    ctx.fillRect(s.x, s.y, s.r, s.r);
+  }
+  ctx.save();
+  ctx.translate(w / 2, h / 2);
+  ctx.scale(camera.zoom, camera.zoom);
+  ctx.translate(-camera.x, -camera.y);
+  bodies.forEach(drawTrail);
+  bodies.forEach(drawBody);
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(p.life, 0);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
+  }
+  ctx.globalAlpha = 1;
+  if (selected) { // slowly turning target ring
+    ctx.strokeStyle = "#E3B64A";
+    ctx.lineWidth = 1.5 / camera.zoom;
+    ctx.setLineDash([8 / camera.zoom, 6 / camera.zoom]);
+    ctx.lineDashOffset = -lastTime / 80;
+    ctx.beginPath();
+    ctx.arc(selected.x, selected.y, selected.r + 8 / camera.zoom, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  if (aim) {
+    Object.assign(aim, toWorld(aim.sx, aim.sy));
+    drawBody(aim);
+  }
+  ctx.restore();
+  if (aim) drawArrow(aim.sx, aim.sy, aim.sx + aim.dx, aim.sy + aim.dy);
+}
+
+// Dashed gold arrow: its length is the launch speed
+function drawArrow(x1, y1, x2, y2) {
+  if (Math.hypot(x2 - x1, y2 - y1) < 5) return;
+  const angle = Math.atan2(y2 - y1, x2 - x1);
+  ctx.save();
+  ctx.strokeStyle = "#E3B64A";
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([7, 6]);
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.moveTo(x2 - 11 * Math.cos(angle - 0.45), y2 - 11 * Math.sin(angle - 0.45));
+  ctx.lineTo(x2, y2);
+  ctx.lineTo(x2 - 11 * Math.cos(angle + 0.45), y2 - 11 * Math.sin(angle + 0.45));
+  ctx.stroke();
+  ctx.restore();
+}
+
+// One small step: force = G * m1 * m2 / distance squared
+function step(dt) {
+  for (let i = 0; i < bodies.length; i++) {
+    for (let j = i + 1; j < bodies.length; j++) {
+      const a = bodies[i], b = bodies[j];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const d2 = dx * dx + dy * dy + softening * softening;
+      const d = Math.sqrt(d2);
+      const force = G * a.m * b.m / d2;
+      const fx = force * dx / d, fy = force * dy / d;
+      a.vx += fx / a.m * dt;
+      a.vy += fy / a.m * dt;
+      b.vx -= fx / b.m * dt;
+      b.vy -= fy / b.m * dt;
+    }
+  }
+  for (const b of bodies) {
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+  }
+}
+
+function explode(x, y) {
+  for (let i = 0; i < 36; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 30 + Math.random() * 120;
+    particles.push({ x, y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
+                     life: 1, color: i % 2 ? "#E3B64A" : "#E0664F" });
+  }
+}
+
+// Join touching bodies. Total momentum (mass x velocity) stays the same.
+function merge() {
+  for (let i = 0; i < bodies.length; i++) {
+    for (let j = i + 1; j < bodies.length; j++) {
+      let a = bodies[i], b = bodies[j];
+      if (Math.hypot(b.x - a.x, b.y - a.y) > (a.r + b.r) * 0.8) continue;
+      const rankA = TYPES[a.type].rank, rankB = TYPES[b.type].rank;
+      if (rankB > rankA || (rankB === rankA && b.m > a.m)) [a, b] = [b, a];
+      const m = a.m + b.m;
+      explode((a.x * b.m + b.x * a.m) / m, (a.y * b.m + b.y * a.m) / m);
+      a.x = (a.x * a.m + b.x * b.m) / m;
+      a.y = (a.y * a.m + b.y * b.m) / m;
+      a.vx = (a.vx * a.m + b.vx * b.m) / m;
+      a.vy = (a.vy * a.m + b.vy * b.m) / m;
+      a.r = Math.cbrt(a.r ** 3 + b.r ** 3);
+      a.m = m;
+      collisions++;
+      if (selected === b) follow(a);
+      bodies[i] = a;
+      bodies.splice(j, 1);
+      j = i; // check the bigger body against everything again
+    }
+  }
+}
+
+// Move the camera smoothly to a body, or back to the middle
+function follow(body) {
+  selected = body;
+  const target = body || { x: 0, y: 0 };
+  camera.offX = camera.x - target.x;
+  camera.offY = camera.y - target.y;
+}
+
+// Speed needed for a circular orbit around mass M at distance d
+function orbitSpeed(M, d) {
+  return Math.sqrt(G * M * d * d / (d * d + softening * softening) ** 1.5);
+}
+
+function add(type, x, y, vx, vy, extra) {
+  const t = TYPES[type];
+  const body = { type, x, y, vx, vy, m: t.m, r: t.r, trail: [],
+                 color: t.color || colors[created++ % colors.length], ...extra };
+  bodies.push(body);
+  return body;
+}
+
+// Put a new body on a circular orbit around a parent body
+function orbit(parent, type, d, angle, extra, direction = 1) {
+  const v = orbitSpeed(parent.m, d) * direction;
+  return add(type, parent.x + Math.cos(angle) * d, parent.y + Math.sin(angle) * d,
+             parent.vx - Math.sin(angle) * v, parent.vy + Math.cos(angle) * v, extra);
+}
+
+const PRESETS = {
+  solar() {
+    softening = 3; // moons orbit close to their planets
+    const star = add("star", 0, 0, 0, 0, { m: 8000, r: 34 });
+    orbit(star, "planet", 70, 1);
+    orbit(star, "planet", 118, 4);
+    const earth = orbit(star, "planet", 230, 2.5, { m: 150 });
+    orbit(earth, "moon", 16, 0, { r: 4 }, -1);
+    const giant = orbit(star, "planet", 420, 5.5, { m: 250, r: 14 });
+    orbit(giant, "moon", 22, 1, { r: 4 }, -1);
+    orbit(giant, "moon", 36, 4, { r: 4 }, -1);
+    return 465;
+  },
+  binary() {
+    const v = Math.sqrt(G * 1500 / 320);
+    add("star", -80, 0, 0, -v);
+    add("star", 80, 0, 0, v, { color: "#6FB8D6" });
+    const centre = { x: 0, y: 0, vx: 0, vy: 0, m: 3000 };
+    orbit(centre, "planet", 400, 0);
+    orbit(centre, "planet", 560, 3);
+    return 580;
+  },
+  blackhole() {
+    const hole = add("blackhole", 0, 0, 0, 0);
+    for (let i = 0; i < 90; i++) {
+      orbit(hole, "moon", 70 + Math.random() * 240, Math.random() * Math.PI * 2,
+            { m: 0.2, r: 3, color: i % 3 ? "#E3B64A" : "#E0664F" });
+    }
+    return 320;
+  },
+  eight() {
+    // Known three-body solution (Chenciner and Montgomery), scaled to the screen
+    softening = 1;
+    const L = 200, V = Math.sqrt(G * 1500 / L);
+    const x = 0.97000436 * L, y = 0.24308753 * L;
+    const vx = 0.93240737 * V, vy = 0.86473146 * V;
+    add("star", -x, y, vx / 2, vy / 2, { r: 16 });
+    add("star", x, -y, vx / 2, vy / 2, { r: 16, color: "#6FB8D6" });
+    add("star", 0, 0, -vx, -vy, { r: 16, color: "#E0664F" });
+    return 250;
+  },
+  chaos() {
+    const rand = n => (Math.random() - 0.5) * n;
+    for (let i = 0; i < 30; i++) {
+      const type = i < 2 ? "star" : i < 20 ? "planet" : "moon";
+      add(type, rand(700), rand(500), rand(160), rand(160));
+    }
+    return 380;
+  }
+};
+
+function loadPreset(name) {
+  bodies.length = 0;
+  particles = [];
+  collisions = days = 0;
+  aim = selected = null;
+  softening = 10;
+  camera.x = camera.y = camera.offX = camera.offY = 0;
+  extent = PRESETS[name]();
+  // remove overall drift so the system stays in the middle
+  let m = 0, px = 0, py = 0;
+  for (const b of bodies) { m += b.m; px += b.m * b.vx; py += b.m * b.vy; }
+  for (const b of bodies) { b.vx -= px / m; b.vy -= py / m; }
+  fitZoom();
+}
+
+function updateTelemetry() {
+  const set = (id, value) => document.getElementById(id).textContent = value;
+  set("tBodies", bodies.length);
+  set("tMass", Math.round(bodies.reduce((sum, b) => sum + b.m, 0)).toLocaleString());
+  set("tHits", collisions);
+  set("tDays", Math.floor(days).toLocaleString());
+  set("tFollow", selected ? (selected.type === "blackhole" ? "black hole" : selected.type) : "");
+  document.getElementById("followRow").hidden = !selected;
+  document.getElementById("stopFollow").hidden = !selected;
+}
+
+function loop(time) {
+  const frame = Math.min((time - lastTime) / 1000, 0.03);
+  lastTime = time;
+  if (!paused) {
+    const passed = frame * timeSpeed;
+    days += passed * DAYS_PER_SECOND;
+    const steps = Math.ceil(STEPS * Math.max(timeSpeed, 1));
+    for (let i = 0; i < steps; i++) {
+      step(passed / steps);
+      merge();
+    }
+    for (const b of bodies) {
+      b.trail.push({ x: b.x, y: b.y });
+      if (b.trail.length > TRAIL_LENGTH) b.trail.shift();
+    }
+    for (const p of particles) {
+      p.x += p.vx * passed;
+      p.y += p.vy * passed;
+      p.life -= passed * 1.5;
+    }
+    particles = particles.filter(p => p.life > 0);
+  }
+  const target = selected || { x: 0, y: 0 };
+  const ease = Math.exp(-6 * frame);
+  camera.offX *= ease;
+  camera.offY *= ease;
+  camera.x = target.x + camera.offX;
+  camera.y = target.y + camera.offY;
+  draw();
+  updateTelemetry();
+  requestAnimationFrame(loop);
+}
+
+// Press to place a body, drag to set its speed, release to launch
+canvas.addEventListener("pointerdown", e => {
+  if (aim || e.button !== 0) return;
+  const { x, y } = toWorld(e.clientX, e.clientY);
+  // click on a body to select it and follow it
+  const hit = bodies.find(o => Math.hypot(x - o.x, y - o.y) < o.r + 8 / camera.zoom);
+  if (hit) { follow(hit); return; }
+  const type = TYPES[selectedType];
+  aim = { type: selectedType, x, y, sx: e.clientX, sy: e.clientY, dx: 0, dy: 0,
+          r: type.r, m: type.m, trail: [],
+          color: type.color || colors[created++ % colors.length], id: e.pointerId };
+  canvas.setPointerCapture(e.pointerId);
+});
+
+canvas.addEventListener("pointermove", e => {
+  if (!aim || e.pointerId !== aim.id) return;
+  aim.dx = e.clientX - aim.sx;
+  aim.dy = e.clientY - aim.sy;
+});
+
+canvas.addEventListener("pointerup", e => {
+  if (!aim || e.pointerId !== aim.id) return;
+  const { type, r, m, color, sx, sy, dx, dy } = aim;
+  const { x, y } = toWorld(sx, sy);
+  // while following, launch speed is measured from the followed body
+  add(type, x, y, dx / camera.zoom + (selected ? selected.vx : 0),
+      dy / camera.zoom + (selected ? selected.vy : 0), { r, m, color });
+  aim = null;
+});
+
+canvas.addEventListener("pointercancel", () => { aim = null; });
+
+// Controls
+const typeButtons = document.querySelectorAll("#types button");
+typeButtons.forEach(button => button.addEventListener("click", () => {
+  selectedType = button.dataset.type;
+  typeButtons.forEach(other => other.setAttribute("aria-pressed", other === button));
+}));
+
+document.getElementById("speed").addEventListener("input", e => {
+  timeSpeed = Number(e.target.value);
+  document.getElementById("speedText").textContent = timeSpeed + "x";
+});
+
+const pauseButton = document.getElementById("pause");
+pauseButton.addEventListener("click", () => {
+  paused = !paused;
+  pauseButton.textContent = paused ? "Play" : "Pause";
+});
+
+document.querySelectorAll("#presets button").forEach(button =>
+  button.addEventListener("click", () => loadPreset(button.dataset.preset)));
+document.getElementById("stopFollow").addEventListener("click", () => follow(null));
+window.addEventListener("keydown", e => { if (e.key === "Escape") follow(null); });
+
+window.addEventListener("resize", resize);
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
